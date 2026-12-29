@@ -25,6 +25,7 @@ check_doc_budget "docs/SPEC.md"    250 320 "废弃字段直接删；超大项目
 project_quick() {
   npm run build
   npm run verify
+  # 保留顶层全部单测及 ASAR、UI 回归，便携包 E2E 在打包后执行。
   node --test tests/*.test.mjs
 }
 
@@ -36,5 +37,7 @@ project_full() {
   test -f dist/t3-translate-bridge-native/native/main-hook.cjs
   test -f dist/t3-translate-bridge-native/native/server.cjs
   test -f dist/t3-translate-bridge-native/native/renderer-bundle.js
+  test -s dist/t3-translate-bridge-native/README.txt
+  node --test tests/e2e/*.test.mjs
   ls -la dist/native dist/t3-translate-bridge-native dist/t3-translate-bridge-native/native > artifacts/verify/dist-manifest.txt
 }
