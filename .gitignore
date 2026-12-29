@@ -1,0 +1,33 @@
+# 运行期验收截图、拼图与本地私有凭据（永不入库）
+artifacts/
+artifacts/verify/
+artifacts/dogfood/
+artifacts/private/
+.issues/
+test-results/
+playwright-report/
+
+# 环境变量与密钥防漏
+.env
+.env.*
+!.env*.example
+!.env.example
+!.env.*.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.vvbk
+secrets/
+auths/
+
+# 构建产物与依赖缓存
+dist/
+node_modules/
+*.tmp
+.tmp/
+
+# 系统与日志杂项
+*.log
+.DS_Store
+Thumbs.db

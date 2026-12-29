@@ -1,0 +1,21 @@
+{
+  "name": "t3-translate-bridge",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Native bidirectional translation integration for official T3 Code (Beta) with self-managed providers/models and optional one-shot OMP import.",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/sync-core.mjs",
+    "verify": "node scripts/verify-native.mjs",
+    "pack": "node scripts/sync-core.mjs && node scripts/pack-dist.mjs",
+    "patch:install": "node scripts/sync-core.mjs && node scripts/patch-t3code.mjs install",
+    "patch:uninstall": "node scripts/patch-t3code.mjs uninstall",
+    "patch:status": "node scripts/patch-t3code.mjs status",
+    "daemon": "node scripts/bridge-daemon.mjs",
+    "test": "node scripts/sync-core.mjs && node --test tests/*.test.mjs"
+  },
+  "license": "MIT"
+}
