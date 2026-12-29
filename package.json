@@ -17,5 +17,5 @@
     "daemon": "node scripts/bridge-daemon.mjs",
     "test": "node scripts/sync-core.mjs && node --test tests/*.test.mjs"
   },
-  "license": "MIT"
+  "license": "SEE LICENSE IN LICENSE"
 }
