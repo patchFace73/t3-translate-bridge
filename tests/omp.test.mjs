@@ -143,6 +143,8 @@ test("loadOmpCatalog loads providers, picks smol role default, and strips apiKey
     api: openai-completions
     auth: apiKey
     apiKey: TEST_PROVIDER_KEY
+    headers:
+      X-Private: private-header-value
     models:
       - id: big-model
         name: Big Model
@@ -159,6 +161,9 @@ test("loadOmpCatalog loads providers, picks smol role default, and strips apiKey
     assert.equal(catalog.providers[0].hasApiKey, true);
     assert.equal("apiKey" in catalog.providers[0], false);
     assert.equal(catalog.internalProviders[0].apiKey, "secret-value-xyz");
+    assert.equal(catalog.internalProviders[0].headers["X-Private"], "private-header-value");
+    assert.equal("headers" in catalog.providers[0], false);
+    assert.doesNotMatch(JSON.stringify(catalog.providers), /secret-value-xyz|private-header-value/);
     assert.deepEqual(catalog.defaultSelection, {
       providerId: "demo",
       modelId: "fast-flash",
@@ -180,13 +185,14 @@ test("loadOmpCatalog can read real local ~/.omp/agent if present without leaking
   assert.ok(catalog.providers.length >= 1, "Expected at least one local OMP provider");
   for (const p of catalog.providers) {
     assert.equal("apiKey" in p, false, "Public provider must never expose apiKey");
+    assert.equal("headers" in p, false);
     assert.ok(Array.isArray(p.models));
   }
   assert.ok(catalog.defaultSelection.providerId, "Expected a default OMP provider selection");
   assert.ok(catalog.defaultSelection.modelId, "Expected a default OMP model selection");
 });
 
-test("Pass-4 regressions: resolveOmpAgentDir expands ~ and parseSimpleYaml parses unquoted YAML flow objects", async () => {
+test("Pass-4 regressions: resolveOmpAgentDir expands ~ and parseSimpleYaml parses unquoted YAML flow objects", async (t) => {
   const tmpHome = await fs.mkdtemp(path.join(os.tmpdir(), "t3tb-omp-tilde-"));
   try {
     const ompSub = path.join(tmpHome, ".omp", "agent");
@@ -208,9 +214,17 @@ test("Pass-4 regressions: resolveOmpAgentDir expands ~ and parseSimpleYaml parse
     const yamlParsed = parseSimpleYaml(`thinking: { mode: effort, efforts: [low, high] }`);
     assert.deepEqual(yamlParsed.thinking, { mode: "effort", efforts: ["low", "high"] });
 
-    // Custom explicitDir starting with ~/ expands against os.homedir()
+    // Bind ~ to the fixture, even on a machine with an existing OMP configuration.
+    t.mock.method(os, "homedir", () => tmpHome);
     const expanded = await loadOmpCatalog({ explicitDir: "~/.omp/agent", env: {} });
     assert.equal(expanded.agentDir, path.join(os.homedir(), ".omp", "agent"));
+    assert.equal(expanded.agentDir, ompSub);
+    assert.deepEqual(expanded.warnings, []);
+    assert.equal(expanded.providers[0].id, "flowdemo");
+    const [model] = expanded.providers[0].models;
+    assert.equal(model.id, "flow-model");
+    assert.equal(model.thinkingMode, "effort");
+    assert.deepEqual(model.thinkingEfforts, ["low", "high"]);
   } finally {
     await fs.rm(tmpHome, { recursive: true, force: true });
   }

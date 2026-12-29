@@ -13,6 +13,7 @@ import {
   detectT3CodeAsarPath,
   inspectAsarStatus,
   patchAsarFile,
+  readAsar,
   readAsarEntryBuffer,
   stripMarkedBlock,
   unpatchAsarFile,
@@ -21,7 +22,20 @@ import {
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const nativeDir = path.join(rootDir, "dist", "native");
 
-async function buildMinimalAsar(destPath, filesMap) {
+function unpackedEntries(asarPath) {
+  const entries = {};
+  function visit(node, prefix) {
+    for (const [name, child] of Object.entries(node.files)) {
+      const { files, ...metadata } = child;
+      if (child.unpacked) entries[prefix + name] = metadata;
+      if (files) visit(child, prefix + name + "/");
+    }
+  }
+  visit(readAsar(asarPath).header, "");
+  return entries;
+}
+
+async function buildMinimalAsar(destPath, filesMap, unpacked = {}) {
   const header = { files: {} };
   const chunks = [];
   let offset = 0;
@@ -45,6 +59,13 @@ async function buildMinimalAsar(destPath, filesMap) {
 
   for (const [k, v] of Object.entries(filesMap)) {
     insert(k, v);
+  }
+
+  for (const [name, content] of Object.entries(unpacked)) {
+    const buf = Buffer.from(content);
+    header.files[name] = { unpacked: true, executable: true, size: buf.length, integrity: computeAsarIntegrity(buf) };
+    await fsp.mkdir(`${destPath}.unpacked`, { recursive: true });
+    await fsp.writeFile(path.join(`${destPath}.unpacked`, name), buf);
   }
 
   const jsonBuf = Buffer.from(JSON.stringify(header), "utf8");
@@ -109,13 +130,23 @@ test("ASAR patcher: install -> idempotent reinstall -> uninstall preserves main.
       "apps/desktop/dist-electron/boot.cjs": origBoot,
       "apps/desktop/dist-electron/preload.cjs": origPreload,
       "apps/desktop/dist-electron/main.cjs": origMain,
-    });
+    }, { "host.node": "unpacked binary" });
+
+    const original = await fsp.readFile(asarPath);
+    const metadata = unpackedEntries(asarPath);
+    assert.equal(metadata["host.node"].unpacked, true);
+    function checkHost() {
+      assert.deepEqual(unpackedEntries(asarPath), metadata);
+      assert.deepEqual(readAsarEntryBuffer(asarPath, "host.node"), Buffer.from("unpacked binary"));
+      assert.deepEqual(fs.readFileSync(`${asarPath}.t3tb-orig`), original);
+    }
 
     assert.equal(inspectAsarStatus(asarPath).installed, false);
 
     // First install
     const r1 = await patchAsarFile(asarPath, nativeDir);
     assert.equal(r1.status, "installed");
+    checkHost();
     assert.equal(r1.check.installed, true);
     assert.equal(readAsarEntryBuffer(asarPath, "apps/desktop/dist-electron/main.cjs").toString("utf8"), origMain);
     assert.ok(readAsarEntryBuffer(asarPath, "apps/desktop/dist-electron/boot.cjs").toString("utf8").includes("main-hook.cjs"));
@@ -124,18 +155,40 @@ test("ASAR patcher: install -> idempotent reinstall -> uninstall preserves main.
     // Idempotent second install must NOT duplicate markers
     const r2 = await patchAsarFile(asarPath, nativeDir);
     assert.equal(r2.status, "installed");
+    checkHost();
+    const preloadAfter2 = readAsarEntryBuffer(asarPath, "apps/desktop/dist-electron/preload.cjs").toString();
+    assert.equal(preloadAfter2.split("[t3-translate-bridge:start]").length, 2);
     const bootAfter2 = readAsarEntryBuffer(asarPath, "apps/desktop/dist-electron/boot.cjs").toString("utf8");
     assert.equal(bootAfter2.split("[t3-translate-bridge:start]").length, 2);
 
     // Uninstall cleanly restores boot/preload and removes t3-translate-bridge dir while preserving main.cjs
     const u = await unpatchAsarFile(asarPath);
     assert.equal(u.status, "uninstalled");
+    checkHost();
+    const desktop = readAsar(asarPath).header.files.apps.files.desktop.files["dist-electron"];
+    assert.equal("t3-translate-bridge" in desktop.files, false);
+    assert.equal(readAsarEntryBuffer(asarPath, "apps/desktop/dist-electron/boot.cjs").toString().trim(), origBoot.trim());
+    const restoredPreload = readAsarEntryBuffer(asarPath, "apps/desktop/dist-electron/preload.cjs").toString();
+    assert.deepEqual(restoredPreload.split("\n").filter(Boolean), origPreload.split("\n").filter(Boolean));
     assert.equal(inspectAsarStatus(asarPath).installed, false);
     assert.equal(readAsarEntryBuffer(asarPath, "apps/desktop/dist-electron/main.cjs").toString("utf8"), origMain);
     assert.equal(readAsarEntryBuffer(asarPath, "apps/desktop/dist-electron/t3-translate-bridge/main-hook.cjs"), null);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("Missing preload aborts installation without touching the archive or clean backup", async (t) => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "t3tb-invalid-"));
+  t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+  const asar = path.join(dir, "app.asar");
+  await buildMinimalAsar(asar, { "apps/desktop/dist-electron/boot.cjs": 'require("./main.cjs");' });
+  const original = await fsp.readFile(asar);
+  await fsp.writeFile(`${asar}.t3tb-orig`, "existing backup");
+  await assert.rejects(patchAsarFile(asar, nativeDir), /missing .*preload/);
+  assert.deepEqual(await fsp.readFile(asar), original);
+  assert.equal(await fsp.readFile(`${asar}.t3tb-orig`, "utf8"), "existing backup");
+  assert.equal(fs.existsSync(`${asar}.t3tb-staged`), false);
 });
 
 test("Real T3 Code app.asar copy round-trip preserves main.cjs and unpacked metadata", async () => {
@@ -146,17 +199,20 @@ test("Real T3 Code app.asar copy round-trip preserves main.cjs and unpacked meta
   try {
     const copyPath = path.join(tmpDir, "app.asar");
     await fsp.copyFile(realAsar, copyPath);
+    const metadata = unpackedEntries(copyPath);
     const origMainBuf = readAsarEntryBuffer(copyPath, "apps/desktop/dist-electron/main.cjs");
     assert.ok(origMainBuf && origMainBuf.length > 100_000);
 
     const installed = await patchAsarFile(copyPath, nativeDir);
     assert.equal(installed.status, "installed");
     assert.equal(installed.check.installed, true);
+    assert.deepEqual(unpackedEntries(copyPath), metadata);
     const patchedMainBuf = readAsarEntryBuffer(copyPath, "apps/desktop/dist-electron/main.cjs");
     assert.ok(origMainBuf.equals(patchedMainBuf), "Real main.cjs (including t3-bg-patch) must stay byte-identical");
 
     const uninstalled = await unpatchAsarFile(copyPath);
     assert.equal(uninstalled.status, "uninstalled");
+    assert.deepEqual(unpackedEntries(copyPath), metadata);
     const restoredMainBuf = readAsarEntryBuffer(copyPath, "apps/desktop/dist-electron/main.cjs");
     assert.ok(origMainBuf.equals(restoredMainBuf));
   } finally {
@@ -164,7 +220,13 @@ test("Real T3 Code app.asar copy round-trip preserves main.cjs and unpacked meta
   }
 });
 
-test("main-hook.cjs enforces origin allowlist and method allowlist on t3tb:rpc", async () => {
+test("main-hook.cjs enforces origin allowlist and method allowlist on t3tb:rpc", async (t) => {
+  const userData = await fsp.mkdtemp(path.join(os.tmpdir(), "t3tb-hook-"));
+  t.after(() => fsp.rm(userData, { recursive: true, force: true }));
+  const dir = path.join(userData, "t3-translate-bridge");
+  await fsp.mkdir(dir, { mode: 0o700 });
+  const configPath = path.join(dir, "providers.json");
+  await fsp.writeFile(configPath, JSON.stringify({ version: 1, providers: [] }), { mode: 0o600 });
   const req = createRequire(import.meta.url);
   const Module = req("node:module");
   const handlers = new Map();
@@ -173,7 +235,7 @@ test("main-hook.cjs enforces origin allowlist and method allowlist on t3tb:rpc",
 
   const fakeElectron = {
     app: {
-      getPath: () => os.tmpdir(),
+      getPath: () => userData,
       on: (ev, fn) => appListeners.set(ev, fn),
     },
     ipcMain: {
@@ -213,6 +275,14 @@ test("main-hook.cjs enforces origin allowlist and method allowlist on t3tb:rpc",
     const provSnap = await rpc({ senderFrame: { url: "t3code://app/" } }, { method: "getProviders" });
     assert.equal(provSnap.ok, true);
     assert.ok(Array.isArray(provSnap.providers));
+    assert.deepEqual(provSnap.providers, []);
+    assert.equal(provSnap.configPath, configPath);
+    const data = { id: "local", baseUrl: "https://example.com/v1", apiKey: "fixture-private", models: ["m"] };
+    const trusted = { senderFrame: { url: "t3code://app/" } };
+    const added = await rpc(trusted, { method: "upsertProvider", data });
+    assert.equal(JSON.stringify(added).includes(data.apiKey), false);
+    const beforeDenied = await fsp.readFile(configPath, "utf8");
+    assert.equal(JSON.parse(beforeDenied).providers[0].apiKey, data.apiKey);
 
     // 3b. Subframe RPC must be rejected even on trusted URL (including provider write methods)
     const mainFrame = { url: "t3code://app/" };
@@ -229,6 +299,16 @@ test("main-hook.cjs enforces origin allowlist and method allowlist on t3tb:rpc",
       () => rpc({ senderFrame: { url: "https://evil.example/page" } }, { method: "deleteProvider", params: { id: "x" } }),
       /untrusted origin/i,
     );
+
+    for (const event of [
+      { senderFrame: subFrame, sender: { mainFrame } },
+      { senderFrame: { url: "https://evil.example/" } },
+      { senderFrame: mainFrame, sender: { mainFrame, getLastWebPreferences: () => ({ preload: "/preview.cjs" }) } },
+    ]) {
+      await assert.rejects(() => rpc(event, { method: "deleteProvider", data: { id: "local" } }), /rejected RPC/);
+      assert.equal(await fsp.readFile(configPath, "utf8"), beforeDenied);
+    }
+    assert.deepEqual((await rpc(trusted, { method: "getProviders" })).providers, added.providers);
 
     // 4. web-contents-created only injects into window webContents on allowed URL
     const wcHandler = appListeners.get("web-contents-created");
@@ -371,7 +451,16 @@ test("patch marker helpers are strictly idempotent & server disposeSync flushes 
     });
     await svc.translatePrompt({ text: "测试同步刷盘" });
     svc.disposeSync();
-    const raw = await fsp.readFile(path.join(tmpDir, "translation-cache.json"), "utf8");
+    const cachePath = path.join(tmpDir, "translation-cache.json");
+    const raw = fs.readFileSync(cachePath, "utf8");
+    if (process.platform !== "win32") assert.equal(fs.statSync(cachePath).mode & 0o777, 0o600);
+    const { version, prompts } = JSON.parse(raw);
+    assert.equal(version, 2);
+    for (const [prefix, expected] of [["o:", "测试同步刷盘"], ["e:", "Synced prompt"], ["pm:", "Synced prompt"]]) {
+      const matches = Object.keys(prompts).filter((key) => key.startsWith(prefix));
+      assert.equal(matches.length, 1);
+      assert.equal(prompts[matches[0]].value, expected);
+    }
     assert.ok(raw.includes("Synced prompt"), "disposeSync() must flush dirty cache synchronously without waiting for 400ms debounce");
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
@@ -391,6 +480,7 @@ test("ASAR patcher supports stageOnly+writeBackup and unpatch stageOnly without 
       "apps/desktop/dist-electron/main.cjs": "console.log('orig');\n",
     });
 
+    const original = await fsp.readFile(asarPath);
     const staged = await patchAsarFile(asarPath, nativeDir, { stageOnly: true, writeBackup: true });
     assert.equal(staged.status, "staged");
     assert.equal(staged.check.installed, true);
@@ -398,6 +488,9 @@ test("ASAR patcher supports stageOnly+writeBackup and unpatch stageOnly without 
     assert.equal(fs.existsSync(`${asarPath}.t3tb-orig`), true, "writeBackup must create clean backup");
     assert.equal(fs.existsSync(staged.stagedPath), true);
 
+    assert.deepEqual(await fsp.readFile(asarPath), original);
+    assert.deepEqual(await fsp.readFile(staged.backupPath), original);
+    const patched = await fsp.readFile(staged.stagedPath);
     await fsp.rename(staged.stagedPath, asarPath);
     assert.equal(inspectAsarStatus(asarPath).installed, true);
 
@@ -406,6 +499,9 @@ test("ASAR patcher supports stageOnly+writeBackup and unpatch stageOnly without 
     assert.equal(unStage.check.installed, false);
     assert.equal(inspectAsarStatus(asarPath).installed, true, "Live ASAR stays untouched during unpatch stageOnly");
     assert.equal(fs.existsSync(unStage.stagedPath), true);
+    assert.deepEqual(await fsp.readFile(asarPath), patched);
+    assert.deepEqual(await fsp.readFile(staged.backupPath), original);
+    assert.equal(inspectAsarStatus(unStage.stagedPath).installed, false);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

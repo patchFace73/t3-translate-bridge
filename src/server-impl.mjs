@@ -926,14 +926,15 @@ export function createTranslateService({
           usedModelId = wholeRes.modelId;
         }
 
-        const isWholeUntranslated =
-          typeof translation.whole === "string" && untranslatedBlock(source, translation.whole);
+        const hasUntranslatedText = translation.blocks
+          ? translation.blocks.some((out, index) => untranslatedBlock(blocks[index], out))
+          : untranslatedBlock(source, translation.whole);
         const record = {
           translation,
           providerId: usedProviderId,
           modelId: usedModelId,
         };
-        if (!isWholeUntranslated) {
+        if (!hasUntranslatedText) {
           const actualKey = replyCacheKey(targetLang, source, usedProviderId, usedModelId);
           await cache.setReply(actualKey, record);
           if (cacheKey && cacheKey !== actualKey) {
@@ -1023,18 +1024,30 @@ export function activate(t3x) {
     log: (...args) => t3x.log?.(...args),
   });
 
-  t3x.handle("getProviders", (data) => service.getProviders(data));
-  t3x.handle("upsertProvider", (data) => service.upsertProvider(data));
-  t3x.handle("deleteProvider", (data) => service.deleteProvider(data));
-  t3x.handle("importFromOmp", (data) => service.importFromOmp(data));
-  t3x.handle("getOmpProviders", (data) => service.getOmpProviders(data));
-  t3x.handle("translatePrompt", (data) => service.translatePrompt(data));
-  t3x.handle("translateReply", (data) => service.translateReply(data));
-  t3x.handle("lookupPrompt", (data) => service.lookupPrompt(data));
-  t3x.handle("testProvider", (data) => service.testProvider(data));
-  t3x.handle("getCacheStats", () => service.getCacheStats());
-  t3x.handle("clearCache", () => service.clearCache());
+  const unregister = [];
+  function handle(name, handler) {
+    const off = t3x.handle(name, handler);
+    if (typeof off === "function") unregister.push(off);
+  }
+
+  handle("getProviders", (data) => service.getProviders(data));
+  handle("upsertProvider", (data) => service.upsertProvider(data));
+  handle("deleteProvider", (data) => service.deleteProvider(data));
+  handle("importFromOmp", (data) => service.importFromOmp(data));
+  handle("getOmpProviders", (data) => service.getOmpProviders(data));
+  handle("translatePrompt", (data) => service.translatePrompt(data));
+  handle("translateReply", (data) => service.translateReply(data));
+  handle("lookupPrompt", (data) => service.lookupPrompt(data));
+  handle("testProvider", (data) => service.testProvider(data));
+  handle("getCacheStats", () => service.getCacheStats());
+  handle("clearCache", () => service.clearCache());
 
   t3x.log?.(`activated v${t3x.version}`);
-  return () => service.dispose();
+  return async () => {
+    try {
+      await Promise.all(unregister.splice(0).map(async (off) => off()));
+    } finally {
+      await service.dispose();
+    }
+  };
 }

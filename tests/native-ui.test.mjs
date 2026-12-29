@@ -2,9 +2,35 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
+import { setImmediate as nextTurn, setTimeout as poll } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+async function waitFor(ready, description) {
+  const deadline = performance.now() + 3000;
+  while (!ready()) {
+    if (performance.now() >= deadline) assert.fail(`Timed out waiting for ${description}`);
+    await poll(5);
+  }
+}
+
+function readyCard(row) {
+  return row.querySelector('[data-t3tb="reply-card"]')?.getAttribute("data-state") === "ready";
+}
+
+function waitForEditorClosed(body) {
+  return waitFor(() => !body.querySelector('[data-t3tb-action="save-provider"]'), "provider editor to close");
+}
+
+// Drain the controlled RPC, the composer's frame fallback, then its one-shot send bypass.
+// Even cancellation checks must run after a mistaken deferred send would have fired.
+async function settleComposer(t) {
+  await nextTurn();
+  t.mock.timers.runAll();
+  await nextTurn();
+  t.mock.timers.runAll();
+}
 
 test("native renderer-bundle.js compiles cleanly with zero host.* refs and server.mjs only uses node:*", async () => {
   const bundleSrc = await fs.readFile(path.join(rootDir, "dist/native/renderer-bundle.js"), "utf8");
@@ -226,7 +252,7 @@ test("assistant-meta excluded from message selector & TipTap preserves @file/$sk
     });
     assert.equal(prevented, true);
 
-    await new Promise((r) => setTimeout(r, 80));
+    await waitFor(() => sendClicked, "TipTap send");
     assert.match(translatedPayloadSent, /\[\[T3_REF_0\]\]/);
     assert.match(translatedPayloadSent, /\[\[T3_REF_1\]\]/);
     assert.ok(Array.isArray(dispatchedNodes) && dispatchedNodes.length === 1);
@@ -385,7 +411,7 @@ test("unclosed code fence, nested bulletList, T3 marks/chips, mod-enter-multilin
       stopImmediatePropagation: () => {},
     });
     assert.equal(ctrlEnterPrevented, true);
-    await new Promise((r) => setTimeout(r, 60));
+    await waitFor(() => sendBtnClicked > 0, "multiline submit");
     assert.equal(sendBtnClicked, 1);
     assert.equal(editorKeyDispatched, 0);
 
@@ -411,6 +437,13 @@ test("unclosed code fence, nested bulletList, T3 marks/chips, mod-enter-multilin
     ctrl.dispose();
 
     // 4. messages.js: visible-only scan (offscreen history messages must NOT trigger translateReply)
+    let timelineScanned = false;
+    globalThis.document.body = {
+      querySelectorAll() {
+        timelineScanned = true;
+        return [];
+      },
+    };
     let replyCalls = 0;
     const msgFn = new Function(`"use strict";\n${coreSrc}\n${labelsSrc}\n${messagesSrc}\nreturn { createMessagesController };`);
     const { createMessagesController } = msgFn();
@@ -437,7 +470,7 @@ test("unclosed code fence, nested bulletList, T3 marks/chips, mod-enter-multilin
       readRowMessage: () => null,
     });
     mCtrl.sync();
-    await new Promise((r) => setTimeout(r, 220));
+    await waitFor(() => timelineScanned, "offscreen history scan");
     assert.equal(replyCalls, 0);
     mCtrl.dispose();
   } finally {
@@ -714,7 +747,7 @@ test("Native review regressions: React 19 double-buffered Fiber, non-app window 
     targetInput.dispatchEvent({ type: "input", target: targetInput });
     // Now async refreshProviders completes -> triggers renderModalBody() while input is focused!
     resolveOmp({ configPath: "/tmp/providers.json", source: "plugin-config", providers: [], defaultSelection: { providerId: "", modelId: "" }, warnings: [] });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => modalBody.querySelector('[data-t3tb-field="targetLang"]') !== targetInput, "refreshed modal");
     assert.equal(modalBody.children.length, 4, "Re-render during focused input must NOT duplicate modal sections via blur re-entrancy");
     assert.equal(globalThis.document.activeElement?.getAttribute?.("data-t3tb-field"), "targetLang", "Focus must be restored to targetLang input");
     assert.equal(globalThis.document.activeElement?.value, "Traditional Chinese", "In-progress draft must be preserved");
@@ -753,7 +786,7 @@ test("Native review regressions: React 19 double-buffered Fiber, non-app window 
       readRowMessage: () => ({ id: "a1", role: "assistant", text: "This is a finalized English reply.", streaming: false }),
     });
     mCtrl2.sync();
-    await new Promise((r) => setTimeout(r, 220));
+    await waitFor(() => !fakeRow.children.includes(fakeCard), "disabled translation cleanup");
     assert.equal(trCalls, 0, "translateReply=false must NOT schedule any reply translation");
     assert.equal(fakeRow.children.includes(fakeCard), false, "translateReply=false must remove existing reply card");
     mCtrl2.dispose();
@@ -1112,7 +1145,7 @@ test("Pass-7 T3 0.1.17 runtime regressions: live <eM> draft model, resting/zh qu
       stopImmediatePropagation: () => {},
     });
     assert.equal(clickPrevented, true, "Resting inline '加入队列' button must be intercepted");
-    await new Promise((r) => setTimeout(r, 70));
+    await waitFor(() => restingBtnClicked > 0, "queue send");
     assert.match(capturedRawSent, /````md\n```js\n1\n```\n````/, "4-backtick codeBlock fence must be preserved");
     assert.equal(restingBtnClicked, 1, "Resting send button must be clicked after translation");
     assert.ok(rememberedPair, "rememberPromptLocal must be called for chip prompts");
@@ -1166,7 +1199,7 @@ test("Pass-7 T3 0.1.17 runtime regressions: live <eM> draft model, resting/zh qu
       readRowMessage: () => ({ id: "a-k2", role: "assistant", text: "I have fixed the authentication issue.", streaming: false }),
     });
     mCtrl.sync();
-    await new Promise((r) => setTimeout(r, 250));
+    await waitFor(() => readyCard(k2Inner), "translated card before footer");
     const mountedCard = k2Inner.children.find((c) => c.getAttribute?.("data-t3tb") === "reply-card");
     assert.ok(mountedCard, "Reply card must mount inside k2 inner proseEl.parentElement");
     assert.equal(k2Inner.getAttribute("data-t3tb-order-host"), "original-first");
@@ -1408,9 +1441,9 @@ test("Pass-8 regressions: LegendList DOM recycling (streaming assistant & untran
 
     disposables.push(mCtrl);
 
-    // Wait 2 * SCAN_THROTTLE_MS (2 * 180ms = 360ms) so initial scan + post-RPC render scan both complete
+    // Wait for both post-RPC DOM updates before recycling the rows.
     mCtrl.sync();
-    await new Promise((r) => setTimeout(r, 420));
+    await waitFor(() => readyCard(k2Wrap) && recycledUserRow.querySelector('[data-t3tb="user-note"]'), "initial card and note");
     // Verify msgA is hidden in `only` mode with translation card mounted, and u1 has "原中文：请修复登录超时"
     assert.equal(prose.classList.contains("t3tb-hidden-original"), true);
     assert.ok(k2Wrap.querySelector('[data-t3tb="reply-card"]'));
@@ -1423,7 +1456,7 @@ test("Pass-8 regressions: LegendList DOM recycling (streaming assistant & untran
     liveUserMsg = { id: "u2", role: "user", text: "Run npm test", streaming: false };
 
     mCtrl.sync();
-    await new Promise((r) => setTimeout(r, 220));
+    await waitFor(() => pendingUser2Resolve, "recycled user lookup");
     assert.equal(
       prose.classList.contains("t3tb-hidden-original"),
       false,
@@ -1531,7 +1564,7 @@ test("Pass-8 regressions: LegendList DOM recycling (streaming assistant & untran
     });
     assert.equal(freshRequested, true, "shouldInterceptNow must request fresh=true context");
     assert.equal(enterIntercepted, true, "0ms fresh driver read must intercept immediately after shortcut switch to Claude");
-    await new Promise((r) => setTimeout(r, 50));
+    await waitFor(() => fakeTa.value === "Please fix the concurrency issue here.", "fresh driver translation");
     assert.equal(promptTranslated, 1);
     cCtrl.dispose();
 
@@ -1570,27 +1603,32 @@ test("Pass-8 regressions: LegendList DOM recycling (streaming assistant & untran
     globalThis.document.querySelector = (sel) =>
       sel.includes("conversation") ? { querySelectorAll: () => [coldRow] } : null;
 
+    let coldScans = 0;
     const coldCtrl = createMessagesController({
       client: bClient,
       getSettings: () => coldSettings,
       getChatContext: () => ({ overlayActive: true, driver: "claude", working: false }),
       findComposer: () => null,
       openSettings: () => {},
-      readRowMessage: () => ({ id: "cold-1", role: "assistant", text: "Cold start visible English message.", streaming: false }),
+      readRowMessage: () => {
+        coldScans += 1;
+        return { id: "cold-1", role: "assistant", text: "Cold start visible English message.", streaming: false };
+      },
     });
     disposables.push(coldCtrl);
     coldCtrl.sync();
-    await new Promise((r) => setTimeout(r, 220));
+    await waitFor(() => finishFirstRpc, "cold-start RPC");
     assert.equal(rpcReplyCalls, 1, "Initial cold-start scan fires 1st translateReply");
 
     // Mid-flight: OMP catalog warmup finishes and writes defaultSelection into settings!
+    const beforeHydration = coldScans;
     coldSettings = { ...coldSettings, providerId: "vulture", modelId: "deepseek-v4.1-flash" };
     coldCtrl.sync();
-    await new Promise((r) => setTimeout(r, 220));
+    await waitFor(() => coldScans > beforeHydration, "scan with hydrated model");
     assert.equal(rpcReplyCalls, 1, "Hydrating default model mid-flight must coalesce without firing a 2nd IPC");
 
     finishFirstRpc?.();
-    await new Promise((r) => setTimeout(r, 240));
+    await waitFor(() => readyCard(coldRow), "coalesced translation");
     assert.equal(rpcReplyCalls, 1, "After completion, hydrated signature matches without re-requesting");
     assert.ok(coldRow.querySelector('[data-t3tb="reply-card"]'), "Coalesced reply card renders cleanly");
     coldCtrl.dispose();
@@ -1818,8 +1856,9 @@ test("Self-managed Provider & Model Manager UI: add, edit (keep blank key), two-
     });
 
     ui.open();
-    await new Promise((r) => setTimeout(r, 20));
     const modalBody = bodyEl.children[0].children[0].children[1];
+    const initialSection = modalBody.children[0];
+    await waitFor(() => modalBody.children[0] !== initialSection, "provider refresh");
 
     // 1. Click "+ Add" -> fill DeepSeek fields -> Save
     modalBody.querySelector('[data-t3tb-action="add-provider"]').click();
@@ -1837,7 +1876,7 @@ test("Self-managed Provider & Model Manager UI: add, edit (keep blank key), two-
     modelsInput.dispatchEvent({ type: "input", target: modelsInput });
 
     modalBody.querySelector('[data-t3tb-action="save-provider"]').click();
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => modalBody.querySelector('[data-t3tb-action="edit-provider"]'), "added provider");
     assert.equal(upsertCalls.length, 1);
     assert.equal(upsertCalls[0].id, "custom-ds");
     assert.equal(upsertCalls[0].models.length, 2);
@@ -1847,7 +1886,7 @@ test("Self-managed Provider & Model Manager UI: add, edit (keep blank key), two-
     // 2. Click "Edit" -> save with blank API key -> preserves key
     modalBody.querySelector('[data-t3tb-action="edit-provider"]').click();
     modalBody.querySelector('[data-t3tb-action="save-provider"]').click();
-    await new Promise((r) => setTimeout(r, 20));
+    await waitForEditorClosed(modalBody);
     assert.equal(upsertCalls.length, 2);
     assert.equal(upsertCalls[1].apiKey, "");
     assert.equal(providers[0].hasApiKey, true);
@@ -1856,13 +1895,13 @@ test("Self-managed Provider & Model Manager UI: add, edit (keep blank key), two-
     modalBody.querySelector('[data-t3tb-action="delete-provider"]').click();
     assert.equal(deleteCalls.length, 0, "First delete click must only enter confirmation state");
     modalBody.querySelector('[data-t3tb-action="delete-provider"]').click();
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => !modalBody.querySelector('[data-t3tb-action="delete-provider"]'), "deleted provider");
     assert.deepEqual(deleteCalls, ["custom-ds"]);
     assert.equal(providers.length, 0);
 
     // 4. Optional one-click OMP import works on demand
     modalBody.querySelector('[data-t3tb-action="import-omp"]').click();
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => modalBody.querySelector('[data-t3tb-action="edit-provider"]'), "imported provider");
     assert.equal(importCalls, 1);
     assert.equal(providers.length, 1);
     assert.equal(providers[0].id, "vulture");
@@ -1878,7 +1917,7 @@ test("Self-managed Provider & Model Manager UI: add, edit (keep blank key), two-
   }
 });
 
-test("Hardening regressions: multi-cycle reply scan stability, cross-thread prompt isolation, Escape cancel, hidden send filter, literalText guard, mixed thinking preserve, clearApiKey & DOM clobber guard", async () => {
+test("Hardening regressions: multi-cycle reply scan stability, cross-thread prompt isolation, Escape cancel, hidden send filter, literalText guard, mixed thinking preserve, clearApiKey & DOM clobber guard", async (t) => {
   const [coreSrc, labelsSrc, clientSrc, composerSrc, messagesSrc, settingsSrc, entrySrc] = await Promise.all([
     fs.readFile(path.join(rootDir, "core.js"), "utf8"),
     fs.readFile(path.join(rootDir, "web/labels.js"), "utf8"),
@@ -2117,28 +2156,35 @@ test("Hardening regressions: multi-cycle reply scan stability, cross-thread prom
     globalThis.document.querySelector = (sel) => (sel.includes("conversation") ? { querySelectorAll: () => [msgRow] } : null);
 
     const { createMessagesController } = new Function(`"use strict";\n${coreSrc}\n${labelsSrc}\n${messagesSrc}\nreturn { createMessagesController };`)();
+    let stableScans = 0;
     const mCtrl = createMessagesController({
       client: wrappedClient,
       getSettings: () => stableSettings,
       getChatContext: () => ({ overlayActive: true, driver: "claude", working: false }),
       findComposer: () => null,
       openSettings: () => {},
-      readRowMessage: () => ({ id: "stable-1", role: "assistant", text: "Stable finalized reply sentence.", streaming: false }),
+      readRowMessage: () => {
+        stableScans += 1;
+        return { id: "stable-1", role: "assistant", text: "Stable finalized reply sentence.", streaming: false };
+      },
     });
     disposables.push(mCtrl);
     mCtrl.sync();
-    // Run across multiple 180ms scan cycles after initial resolution
-    await new Promise((r) => setTimeout(r, 240));
+    // Observe actual completed scans, including two after the translation is ready.
+    await waitFor(() => readyCard(msgRow), "stable reply rendered");
+    let previousScan = stableScans;
     mCtrl.sync();
-    await new Promise((r) => setTimeout(r, 240));
+    await waitFor(() => stableScans > previousScan, "first rescan");
+    previousScan = stableScans;
     mCtrl.sync();
-    await new Promise((r) => setTimeout(r, 240));
+    await waitFor(() => stableScans > previousScan, "second rescan");
     assert.equal(clientTranslateCalls, 1, "Messages controller must NOT re-translate on subsequent scan cycles");
     assert.equal(ipcReplyCalls, 1, "Raw IPC translateReply must fire exactly once");
     mCtrl.dispose();
 
     // 2. Composer: cross-thread prompt isolation, Escape cancel, hidden send filter & literalText guard
     const { createComposerController } = new Function(`"use strict";\n${coreSrc}\n${labelsSrc}\n${composerSrc}\nreturn { createComposerController };`)();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     let currentThreadKey = "env:thread-A";
     let kdHandler = null;
     let sendClicksHidden = 0;
@@ -2193,7 +2239,7 @@ test("Hardening regressions: multi-cycle reply scan stability, cross-thread prom
     cCtrl.onThreadChange("env:thread-B");
     ta.value = "thread-B draft";
     resolvers[0]({ translated: "Please refactor the login flow." });
-    await new Promise((r) => setTimeout(r, 60));
+    await settleComposer(t);
     assert.equal(ta.value, "thread-B draft", "Stale thread-A translation must NEVER overwrite thread-B editor");
     assert.equal(sendClicksHidden, 0);
     assert.equal(sendClicksVisible, 0, "Stale thread-A translation must NEVER send into thread-B");
@@ -2206,7 +2252,7 @@ test("Hardening regressions: multi-cycle reply scan stability, cross-thread prom
     kdHandler({ key: "Escape", isComposing: false, preventDefault() { escPrevented = true; }, stopImmediatePropagation() {} });
     assert.equal(escPrevented, true);
     resolvers[1]({ translated: "Should be discarded." });
-    await new Promise((r) => setTimeout(r, 60));
+    await settleComposer(t);
     assert.equal(ta.value, "需要取消的翻译");
     assert.equal(sendClicksVisible, 0);
 
@@ -2215,7 +2261,7 @@ test("Hardening regressions: multi-cycle reply scan stability, cross-thread prom
     kdHandler({ key: "Enter", ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, repeat: false, isComposing: false, keyCode: 13, preventDefault() {}, stopImmediatePropagation() {} });
     assert.equal(resolvers.length, 3);
     resolvers[2]({ translated: "Normal send test." });
-    await new Promise((r) => setTimeout(r, 60));
+    await settleComposer(t);
     assert.equal(sendClicksHidden, 0, "Inert hidden submit button must be skipped");
     assert.equal(sendClicksVisible, 1, "Visible submit button must be clicked");
 
@@ -2227,6 +2273,8 @@ test("Hardening regressions: multi-cycle reply scan stability, cross-thread prom
     assert.equal(litPrevented, false, "literalText pending answer must bypass translation");
     assert.equal(resolvers.length, 3);
     cCtrl.dispose();
+
+    t.mock.timers.reset();
 
     // 3. Settings UI: mixed thinkingMode preserve, explicit "none" round-trip, and clearApiKey toggle
     const bodyEl = makeEl("body");
@@ -2300,14 +2348,15 @@ test("Hardening regressions: multi-cycle reply scan stability, cross-thread prom
     });
     disposables.push(ui);
     ui.open();
-    await new Promise((r) => setTimeout(r, 20));
     const modalBody = bodyEl.children[0].children[0].children[1];
+    const initialSection = modalBody.children[0];
+    await waitFor(() => modalBody.children[0] !== initialSection, "provider refresh");
 
     // 3a. Edit mixed provider & save without changing thinking select -> preserves both models' modes
     modalBody.querySelector('[data-t3tb-action="edit-provider"]').click();
     assert.equal(modalBody.querySelector('[data-t3tb-field="edit-thinking"]').value, "preserve");
     modalBody.querySelector('[data-t3tb-action="save-provider"]').click();
-    await new Promise((r) => setTimeout(r, 20));
+    await waitForEditorClosed(modalBody);
     assert.equal(upserts[0].models[0].thinkingMode, "effort");
     assert.equal(upserts[0].models[1].thinkingMode, null);
     assert.equal(upserts[0].models[1].reasoning, false);
@@ -2319,7 +2368,7 @@ test("Hardening regressions: multi-cycle reply scan stability, cross-thread prom
     thinkSel.dispatchEvent({ type: "change", target: thinkSel });
     modalBody.querySelector('[data-t3tb-action="toggle-clear-key"]').click();
     modalBody.querySelector('[data-t3tb-action="save-provider"]').click();
-    await new Promise((r) => setTimeout(r, 20));
+    await waitForEditorClosed(modalBody);
     assert.equal(upserts[1].clearApiKey, true);
     assert.equal(upserts[1].models[0].thinkingMode, "none");
     assert.equal(upserts[1].models[1].thinkingMode, "none");
@@ -2345,7 +2394,7 @@ test("Hardening regressions: multi-cycle reply scan stability, cross-thread prom
   }
 });
 
-test("Cross-thread translation isolation: per-thread state, detached send to origin A without touching B, editor snapshot & waitTwoFrames guards, user-edit cancel, and Fiber/history hooks", async () => {
+test("Cross-thread translation isolation: per-thread state, detached send to origin A without touching B, editor snapshot & waitTwoFrames guards, user-edit cancel, and Fiber/history hooks", async (t) => {
   const [coreSrc, labelsSrc, composerSrc, entrySrc] = await Promise.all([
     fs.readFile(path.join(rootDir, "core.js"), "utf8"),
     fs.readFile(path.join(rootDir, "web/labels.js"), "utf8"),
@@ -2488,6 +2537,7 @@ test("Cross-thread translation isolation: per-thread state, detached send to ori
     )();
 
     // 1. Concurrent A -> B switch with detached send: A finishes in background and delivers ONLY to A; B stays clean & can send its own prompt!
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     let liveThreadKey = "thread:env-1:A";
     let sendClicksOn = [];
     const detachedSends = [];
@@ -2512,8 +2562,8 @@ test("Cross-thread translation isolation: per-thread state, detached send to ori
         getCachedCatalog: () => null,
         rememberPromptLocal: (orig, eng) => rememberedPairs.push({ orig, eng }),
         translatePrompt: (text) =>
-          new Promise((resolve) => {
-            pendingTranslations.push({ text, resolve });
+          new Promise((resolve, reject) => {
+            pendingTranslations.push({ text, resolve, reject });
           }),
       },
       getSettings: () => ({ mode: "bilingual", translatePrompt: true, driverScope: "claude", showComposerBar: true }),
@@ -2580,14 +2630,14 @@ test("Cross-thread translation isolation: per-thread state, detached send to ori
 
     // Resolve Session A's translation while user is on Session B!
     pendingTranslations[0].resolve({ translated: "Please check the error in session A." });
-    await new Promise((r) => setTimeout(r, 60));
+    await settleComposer(t);
     assert.equal(ta.value, "请帮我写 B 会话的测试", "Session A's translation must NEVER overwrite Session B's editor");
     assert.equal(sendClicksOn.length, 0, "Session A's translation must NEVER click Send in Session B");
     assert.deepEqual(detachedSends, [{ threadKey: "thread:env-1:A", prompt: "Please check the error in session A." }]);
 
     // Resolve Session B's translation while user stays on Session B -> sends normally to Session B!
     pendingTranslations[1].resolve({ translated: "Please write tests for session B." });
-    await new Promise((r) => setTimeout(r, 60));
+    await settleComposer(t);
     assert.equal(ta.value, "Please write tests for session B.");
     assert.deepEqual(sendClicksOn, [{ threadKey: "thread:env-1:B", text: "Please write tests for session B." }]);
 
@@ -2623,9 +2673,56 @@ test("Cross-thread translation isolation: per-thread state, detached send to ori
     liveThreadKey = "thread:env-1:B";
     ctrl.onThreadChange("thread:env-1:B");
     pendingTranslations[2].resolve({ translated: "Original Chinese intended for A." });
-    await new Promise((r) => setTimeout(r, 60));
+    await settleComposer(t);
     assert.equal(detachedSends.length, 1, "User-edited cancelled job must NEVER call detachedSend");
     assert.equal(sendClicksOn.length, 1);
+
+    await t.test("IME Enter bypasses translation, failed sends preserve the draft for retry and send raw", async () => {
+      const draft = "请检查登录失败原因。\n保留 `auth.ts`。";
+      const enter = (extra = {}) => {
+        let prevented = false;
+        form.dispatchEvent({
+          type: "keydown", key: "Enter", keyCode: 13, ...extra,
+          preventDefault() { prevented = true; }, stopImmediatePropagation() {},
+        });
+        return prevented;
+      };
+      const clickAction = (label) => {
+        const action = barEl.querySelectorAll("button").find((button) => button.textContent === label);
+        assert.ok(action, `Missing recovery action: ${label}`);
+        action.onclick({ preventDefault() {}, stopPropagation() {} });
+      };
+      ta.value = draft;
+      const before = pendingTranslations.length;
+      assert.equal(enter({ isComposing: true }), false);
+      assert.equal(enter({ keyCode: 229 }), false);
+      assert.equal(pendingTranslations.length, before);
+
+      assert.equal(enter(), true);
+      pendingTranslations.at(-1).reject(new Error("provider timeout"));
+      await settleComposer(t);
+      assert.equal(barEl.getAttribute("data-state"), "error");
+      assert.equal(ta.value, draft);
+      assert.equal(sendClicksOn.length, 1);
+      clickAction("重试");
+      assert.equal(pendingTranslations.length, before + 2);
+      assert.equal(pendingTranslations.at(-1).text, draft);
+      pendingTranslations.at(-1).resolve({ translated: "Check login." });
+      await settleComposer(t);
+      assert.deepEqual(sendClicksOn.slice(1), [{ threadKey: liveThreadKey, text: "Check login." }]);
+
+      ta.value = draft;
+      assert.equal(enter(), true);
+      pendingTranslations.at(-1).reject(new Error("provider unavailable"));
+      await settleComposer(t);
+      assert.equal(sendClicksOn.length, 2);
+      clickAction("直接发原文");
+      await settleComposer(t);
+      assert.deepEqual(sendClicksOn.slice(2), [{ threadKey: liveThreadKey, text: draft }]);
+      assert.equal(pendingTranslations.length, before + 3);
+      assert.equal(detachedSends.length, 1);
+      assert.equal(barEl.getAttribute("data-state"), null);
+    });
 
     // 3. Fallback safety nets WITHOUT captureOriginSend:
     //    (a) first-switch when activeThreadKey started null,
@@ -2670,7 +2767,7 @@ test("Cross-thread translation isolation: per-thread state, detached send to ori
     fbCtrl.onThreadChange("env-1:thread-B");
     fbTa.value = "B 的草稿";
     fbResolvers[0]({ translated: "First switch test." });
-    await new Promise((r) => setTimeout(r, 60));
+    await settleComposer(t);
     assert.equal(fbTa.value, "B 的草稿", "First thread switch from null activeThreadKey must NEVER overwrite B");
     assert.equal(fallbackClicks, 0);
 
@@ -2681,7 +2778,7 @@ test("Cross-thread translation isolation: per-thread state, detached send to ori
     fbForm.dispatchEvent({ type: "keydown", key: "Enter", ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, repeat: false, isComposing: false, keyCode: 13, preventDefault() {}, stopImmediatePropagation() {} });
     fbTa.value = "会话B被React静默替换的草稿";
     fbResolvers[1]({ translated: "Chinese input from session A." });
-    await new Promise((r) => setTimeout(r, 60));
+    await settleComposer(t);
     assert.equal(fbTa.value, "会话B被React静默替换的草稿", "Editor snapshot mismatch must block overwriting B even if threadKey failed to change");
     assert.equal(fallbackClicks, 0);
 
@@ -2696,7 +2793,7 @@ test("Cross-thread translation isolation: per-thread state, detached send to ori
     fbTa.value = "两帧窗口切会话测试";
     fbForm.dispatchEvent({ type: "keydown", key: "Enter", ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, repeat: false, isComposing: false, keyCode: 13, preventDefault() {}, stopImmediatePropagation() {} });
     fbResolvers[2]({ translated: "Two-frame race test." });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor(() => rafQueue.length, "first animation frame");
     assert.equal(rafQueue.length, 1, "Should pause on 1st animation frame before sending");
     // Frame 1 runs -> queues Frame 2
     rafQueue.shift()();
@@ -2706,9 +2803,10 @@ test("Cross-thread translation isolation: per-thread state, detached send to ori
     fbTa.value = "B 的草稿内容";
     fbCtrl.onThreadChange("env-1:thread-B");
     rafQueue.shift()();
-    await new Promise((r) => setTimeout(r, 20));
+    await nextTurn();
     assert.equal(fallbackClicks, 0, "Switching thread during waitTwoFrames() must NEVER click Send in Session B");
     fbCtrl.dispose();
+    t.mock.timers.reset();
     if (prevRaf === undefined) delete globalThis.requestAnimationFrame;
     else globalThis.requestAnimationFrame = prevRaf;
 
@@ -2803,17 +2901,24 @@ test("Cross-thread translation isolation: per-thread state, detached send to ori
     globalThis.window.location = { pathname: "/env-1/thread-A", search: "", hash: "" };
     globalThis.window.localStorage = { getItem: () => null, setItem: () => {} };
     globalThis.document.head = makeEl("head");
+    const routes = [];
     const bootEntry = new Function(
+      "routes",
       `"use strict";\n${coreSrc}\n${labelsSrc}\n` +
         `function createBridgeClient(){return{getProviders:async()=>({providers:[]}),getCachedCatalog:()=>null,getActiveTransport:()=>"ipc",getPromptLocal:()=>null,lookupPrompt:async()=>({})};}\n` +
         `function createNativeSettingsUI(){return{open(){},syncGeneralEntry(){},dispose(){}};}\n` +
-        `function createMessagesController(){return{onThreadChange(){},sync(){},dispose(){}};}\n` +
+        `function createMessagesController(){return{onThreadChange(key){routes.push(key)},sync(){},dispose(){}};}\n` +
         `${composerSrc}\n${entrySrc}\nstartNativeTranslateBridge("");`,
     );
-    bootEntry();
+    bootEntry(routes);
+    disposables.push({ dispose: globalThis.window.__t3tbDispose });
+    await nextTurn(); // Finish the startup provider refresh before testing history events.
+    assert.equal(routes.at(-1), "/env-1/thread-A");
     assert.notEqual(globalThis.window.history.pushState, origPush, "history.pushState must be wrapped while active");
     globalThis.window.history.pushState({}, "", "/env-1/thread-B");
-    await new Promise((r) => setTimeout(r, 60));
+    await waitFor(() => routes.at(-1) === "/env-1/thread-B", "pushState thread change");
+    globalThis.window.history.replaceState({}, "", "/env-1/thread-C");
+    await waitFor(() => routes.at(-1) === "/env-1/thread-C", "replaceState thread change");
     globalThis.window.__t3tbDispose();
     assert.equal(globalThis.window.history.pushState, origPush, "history.pushState must be restored cleanly on dispose()");
     assert.equal(globalThis.window.history.replaceState, origReplace, "history.replaceState must be restored cleanly on dispose()");

@@ -40,6 +40,9 @@ test("portable CLI → installed preload and IPC → translation → cold cache 
   await fs.cp(new URL("../../dist/t3-translate-bridge-native/", import.meta.url), kit, { recursive: true });
   const asar = path.join(dir, "app.asar");
   await createHost(dir, asar);
+  const serverAsar = path.join(dir, "server.asar");
+  const serverBytes = Buffer.from("untouched host server");
+  await fs.writeFile(serverAsar, serverBytes);
   const entry = (name) => readAsarEntryBuffer(asar, desktop + name);
   async function cli(command) {
     const args = ["kit/patch-t3code.mjs", command, "--asar", asar];
@@ -51,6 +54,7 @@ test("portable CLI → installed preload and IPC → translation → cold cache 
   assert.equal((await cli("install")).status, "installed");
   assert.equal((await cli("status")).installed, true);
   assert.deepEqual(entry("main.cjs"), Buffer.from(originals["main.cjs"]));
+  assert.deepEqual(await fs.readFile(serverAsar), serverBytes);
 
   // Node lacks Electron's ASAR loader. Extract exactly the installed files for both cold starts.
   await fs.mkdir(path.join(dir, native));
@@ -88,6 +92,20 @@ test("portable CLI → installed preload and IPC → translation → cold cache 
       timeout: 15000,
     });
     assert.equal(requests.length, 2, phase);
+    const store = path.join(dir, "userData", "t3-translate-bridge");
+    const config = JSON.parse(await fs.readFile(path.join(store, "providers.json"), "utf8"));
+    assert.equal(config.providers[0].apiKey, key);
+    const cachePath = path.join(store, "translation-cache.json");
+    if (process.platform !== "win32") {
+      assert.equal((await fs.stat(store)).mode & 0o777, 0o700);
+      assert.equal((await fs.stat(cachePath)).mode & 0o777, 0o600);
+      assert.equal((await fs.stat(path.join(store, "providers.json"))).mode & 0o777, 0o600);
+    }
+    const raw = await fs.readFile(cachePath, "utf8");
+    assert.equal(raw.includes(key), false);
+    const cache = JSON.parse(raw);
+    assert.equal(Object.keys(cache.replies).length, 1);
+    assert.ok(Object.values(cache.prompts).some((p) => p.value === "请修复 @src/login.ts 的登录问题。"));
   }
   for (const { method, url, auth, body } of requests) {
     assert.equal(method, "POST");
@@ -107,5 +125,6 @@ test("portable CLI → installed preload and IPC → translation → cold cache 
     assert.equal(entry(name).toString().trim(), source.trim());
   }
   assert.deepEqual(entry("main.cjs"), Buffer.from(originals["main.cjs"]));
+  assert.deepEqual(await fs.readFile(serverAsar), serverBytes);
   for (const name of assets) assert.equal(entry(native + name), null);
 });

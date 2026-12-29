@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,12 @@ import test from "node:test";
 
 import { activate, createTranslateService, stripThinkingTags } from "../server.mjs";
 import { createBridgeHttpServer } from "../scripts/bridge-daemon.mjs";
+
+async function readPrivateJson(dataDir, name) {
+  const file = path.join(dataDir, name);
+  if (process.platform !== "win32") assert.equal((await fs.stat(file)).mode & 0o777, 0o600, name);
+  return JSON.parse(await fs.readFile(file, "utf8"));
+}
 
 function makeMockCatalog(baseUrl = "https://mock-omp.example.com/v1") {
   const internalProviders = [
@@ -85,6 +92,39 @@ test("translatePrompt + lookupPrompt + cache hit work end-to-end", async () => {
   } finally {
     await service.dispose();
     await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Responses and Anthropic adapters isolate auth headers and extract only the returned text", async () => {
+  const requests = [];
+  const service = createTranslateService({
+    loadCatalog: async () => ({ internalProviders: [] }),
+    fetchImpl: async (url, init) => {
+      requests.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+      return Response.json(url.endsWith("/messages")
+        ? { content: [{ type: "thinking", thinking: "private" }, { type: "text", text: "Check messages." }] }
+        : { output: [{ content: [{ type: "output_text", text: "Check responses." }] }] });
+    },
+  });
+  try {
+    for (const api of ["openai-responses", "anthropic-messages"]) {
+      await service.upsertProvider({ id: api, api, baseUrl: "https://provider.example/v1", apiKey: api, models: ["m"] });
+    }
+    const text = "检查接口";
+    const responses = await service.translatePrompt({ text, providerId: "openai-responses" });
+    const messages = await service.translatePrompt({ text, providerId: "anthropic-messages" });
+    assert.equal(responses.translated, "Check responses.");
+    assert.equal(messages.translated, "Check messages.");
+    assert.deepEqual(requests.map((r) => r.url), ["https://provider.example/v1/responses", "https://provider.example/v1/messages"]);
+    const [a, b] = requests;
+    assert.equal(a.body.input, text);
+    assert.equal(a.headers.authorization, "Bearer openai-responses");
+    assert.equal(a.headers["x-api-key"], undefined);
+    assert.deepEqual(b.body.messages, [{ role: "user", content: text }]);
+    assert.equal(b.headers["x-api-key"], "anthropic-messages");
+    assert.equal(b.headers.authorization, undefined);
+  } finally {
+    await service.dispose();
   }
 });
 
@@ -212,6 +252,7 @@ test("activate(t3x) registers all expected RPC handlers and cleans up cleanly", 
     const stats = await handlers.get("getCacheStats")({});
     assert.equal(stats.ok, true);
     await dispose();
+    assert.equal(handlers.size, 0, "dispose must unregister all RPC handlers returned by t3x.handle");
   } finally {
     await fs.rm(dataDir, { recursive: true, force: true });
   }
@@ -232,7 +273,7 @@ test("bridge-daemon HTTP RPC serves /health, CORS, and /rpc/* for Windows T3 + W
     }),
   });
 
-  const daemon = createBridgeHttpServer({ host: "127.0.0.1", port: 0, service, log: () => {} });
+  const daemon = createBridgeHttpServer({ host: "127.0.0.1", port: 0, authToken: "", service, log: () => {} });
   try {
     const { port } = await daemon.start();
     const base = `http://127.0.0.1:${port}`;
@@ -317,13 +358,44 @@ test("bridge-daemon HTTP RPC serves /health, CORS, and /rpc/* for Windows T3 + W
   }
 });
 
+test("Daemon token and method checks precede provider writes", async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "t3tb-token-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const service = createTranslateService({ dataDir, loadCatalog: async () => makeMockCatalog() });
+  const authToken = randomUUID();
+  const daemon = createBridgeHttpServer({ port: 0, service, authToken });
+  const { port } = await daemon.start();
+  t.after(async () => {
+    await daemon.close();
+    await service.dispose();
+  });
+  const { configPath } = await service.getProviders();
+  const initial = await fs.readFile(configPath);
+  async function post(method, token) {
+    const headers = { "content-type": "application/json", "X-T3TB-Client": "1" };
+    if (token) headers["X-T3TB-Token"] = token;
+    return fetch(`http://127.0.0.1:${port}/rpc/${method}`, {
+      method: "POST", headers, body: JSON.stringify({ id: "vulture" }),
+    });
+  }
+  assert.equal((await post("deleteProvider")).status, 401);
+  assert.equal((await post("deleteProvider", randomUUID())).status, 401);
+  assert.equal((await post("dispose", authToken)).status, 404);
+  assert.deepEqual(await fs.readFile(configPath), initial);
+  assert.equal((await post("deleteProvider", authToken)).status, 200);
+  assert.deepEqual((await readPrivateJson(dataDir, "providers.json")).providers, []);
+});
+
 test("P1 #7 & P2 #9 regressions: inflight dedupe, model-scoped cache, and batched long-reply translation", async () => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "t3tb-srv-batch-"));
+  const firstBatch = Promise.withResolvers();
+  const release = Promise.withResolvers();
   let upstreamCalls = 0;
   const fetchImpl = async (_url, init) => {
     upstreamCalls += 1;
     const body = JSON.parse(init.body);
-    await new Promise((r) => setTimeout(r, 25));
+    firstBatch.resolve();
+    await release.promise;
     if (body.response_format?.type === "json_object") {
       const blocks = JSON.parse(body.messages[1].content);
       return {
@@ -366,10 +438,13 @@ test("P1 #7 & P2 #9 regressions: inflight dedupe, model-scoped cache, and batche
       (_, i) => `This is paragraph ${i + 1} explaining the implementation in detail.`,
     ).join("\n\n");
 
-    const [r1, r2] = await Promise.all([
-      service.translateReply({ text: longReply, providerId: "vulture", modelId: "deepseek-v4.1-flash" }),
-      service.translateReply({ text: longReply, providerId: "vulture", modelId: "deepseek-v4.1-flash" }),
-    ]);
+    const request = { text: longReply, providerId: "vulture", modelId: "deepseek-v4.1-flash" };
+    const first = service.translateReply(request);
+    await firstBatch.promise;
+    const second = service.translateReply(request);
+    release.resolve();
+    const [r1, r2] = await Promise.all([first, second]);
+    assert.equal(r2.cached, false, "Second request must join in flight, not hit a completed cache entry");
     assert.equal(r1.translation.blocks.length, 14);
     assert.deepEqual(r1.translation.blocks, r2.translation.blocks);
     // 14 blocks split into 2 batches (10 + 4), deduped across both concurrent callers -> exactly 2 upstream calls!
@@ -435,6 +510,48 @@ test("Pass-2 #6 regressions: stripThinkingTags strips unclosed <think> and singl
   }
 });
 
+test("Untranslated echoes after retry never survive a cold start, including partial block failures", async (t) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "t3tb-echo-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
+  const first = "I updated the authentication middleware.";
+  const last = "Please run the login tests again.";
+  const multi = first + "\n\n" + last;
+  const calls = [];
+  const options = {
+    dataDir,
+    loadCatalog: async () => makeMockCatalog(),
+    fetchImpl: async (_, init) => {
+      const { messages, response_format } = JSON.parse(init.body);
+      const input = messages[1].content;
+      calls.push(input);
+      if (input === "保留这个缓存项") return Response.json({ choices: [{ message: { content: "Keep this entry." } }] });
+      const content = response_format ? JSON.stringify({ blocks: ["已更新认证中间件。", last] }) : input;
+      return Response.json({ choices: [{ message: { content } }] });
+    },
+  };
+  const service = createTranslateService(options);
+  try {
+    // Keep a valid prompt in the same file so a missing flush cannot pass the negative check.
+    await service.translatePrompt({ text: "保留这个缓存项" });
+    calls.length = 0;
+    await service.translateReply({ text: first });
+    await service.translateReply({ text: multi });
+    assert.deepEqual(calls, [first, first, JSON.stringify([first, last]), last]);
+  } finally {
+    await service.dispose();
+  }
+  const cache = await readPrivateJson(dataDir, "translation-cache.json");
+  assert.deepEqual(cache.replies, {});
+  const cold = createTranslateService(options);
+  try {
+    assert.equal((await cold.lookupPrompt({ text: "Keep this entry." })).original, "保留这个缓存项");
+    assert.equal((await cold.translateReply({ text: first })).cached, false);
+    assert.equal((await cold.translateReply({ text: multi })).cached, false);
+  } finally {
+    await cold.dispose();
+  }
+});
+
 test("Pass-3 regressions: chipLabels persisted to disk, prose-wrapped JSON blocks parsed, and dispose flushes cache", async () => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "t3tb-srv-p3-"));
   const fetchImpl = async (_url, init) => {
@@ -488,6 +605,11 @@ test("Pass-3 regressions: chipLabels persisted to disk, prose-wrapped JSON block
     // 3. dispose() flushes debounced cache immediately so a fresh service instance loads it
     await service.dispose();
 
+    const cache = await readPrivateJson(dataDir, "translation-cache.json");
+    assert.equal(cache.version, 2);
+    assert.deepEqual(Object.values(cache.replies).map((r) => r.value.translation.blocks), [["修复完成。", "测试通过。"]]);
+    assert.equal(JSON.stringify(cache).includes("sk-mock-primary"), false);
+
     const reloaded = createTranslateService({
       dataDir,
       fetchImpl: async () => {
@@ -506,8 +628,9 @@ test("Pass-3 regressions: chipLabels persisted to disk, prose-wrapped JSON block
   }
 });
 
-test("Pass-4 regressions: prompt cache hit persists new chipLabels, URL suffix dedup, and daemon returns 413/400/t3code-dev origin", async () => {
+test("Pass-4 regressions: prompt cache hit persists new chipLabels, URL suffix dedup, and daemon returns 413/400/t3code-dev origin", async (t) => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "t3tb-srv-p4-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const requestedUrls = [];
   const catalogWithFullEndpoint = () => {
     const base = makeMockCatalog("https://mock-omp.example.com/v1/chat/completions");
@@ -529,7 +652,7 @@ test("Pass-4 regressions: prompt cache hit persists new chipLabels, URL suffix d
     },
   });
 
-  const daemon = createBridgeHttpServer({ host: "127.0.0.1", port: 0, service, log: () => {} });
+  const daemon = createBridgeHttpServer({ host: "127.0.0.1", port: 0, authToken: "", service, log: () => {} });
   try {
     // 1. Endpoint URL ending with /chat/completions must NOT become /chat/completions/chat/completions
     const first = await service.translatePrompt({
@@ -576,7 +699,15 @@ test("Pass-4 regressions: prompt cache hit persists new chipLabels, URL suffix d
   } finally {
     await daemon.close();
     await service.dispose();
-    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+  const cold = createTranslateService({ dataDir });
+  try {
+    for (const label of ["@src/a.ts", "@src/b.ts"]) {
+      const note = await cold.lookupPrompt({ text: `Check ${label} carefully` });
+      assert.equal(note.original, `请仔细检查 ${label}`);
+    }
+  } finally {
+    await cold.dispose();
   }
 });
 
@@ -682,8 +813,9 @@ test("Pass-5 regressions: effort thinking priority, staged 400 downgrade keeping
   }
 });
 
-test("Pass-7 regression: dropped chip placeholder & multiline prompt still resolve via lookupPrompt on disk", async () => {
+test("Pass-7 regression: dropped chip placeholder & multiline prompt still resolve via lookupPrompt on disk", async (t) => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "t3tb-srv-p7-"));
+  t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
   const service = createTranslateService({
     dataDir,
     loadCatalog: async () => makeMockCatalog(),
@@ -712,7 +844,13 @@ test("Pass-7 regression: dropped chip placeholder & multiline prompt still resol
     assert.equal(hit.original, "请检查 @src/auth.ts\n并运行 $review 补测。");
   } finally {
     await service.dispose();
-    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+  const cold = createTranslateService({ dataDir });
+  try {
+    const restored = await cold.lookupPrompt({ text: "$review Please inspect @src/auth.ts\nand add unit tests." });
+    assert.equal(restored.original, "请检查 @src/auth.ts\n并运行 $review 补测。");
+  } finally {
+    await cold.dispose();
   }
 });
 
@@ -751,6 +889,7 @@ test("Independent provider store: works without OMP, persists providers.json (ma
       api: "openai-completions",
       auth: "apiKey",
       apiKey: "sk-secret-deepseek-9876",
+      headers: { "X-Private": "fixture-header-value" },
       models: [{ id: "deepseek-chat", name: "DeepSeek Chat", reasoning: false }],
     });
     assert.equal(added.ok, true);
@@ -793,6 +932,14 @@ test("Independent provider store: works without OMP, persists providers.json (ma
       assert.equal(st.mode & 0o077, 0, "providers.json must restrict group/other permissions");
     }
 
+    const disk = await readPrivateJson(dataDir, "providers.json");
+    assert.equal(disk.version, 1);
+    assert.deepEqual(disk.defaultSelection, edited.defaultSelection);
+    assert.deepEqual(disk.providers.map((p) => p.id), ["deepseek-prod"]);
+    assert.equal(disk.providers[0].apiKey, "sk-secret-deepseek-9876");
+    assert.deepEqual(disk.providers[0].headers, { "X-Private": "fixture-header-value" });
+    assert.deepEqual(disk.providers[0].models.map((m) => m.id), ["deepseek-chat", "deepseek-reasoner"]);
+
     let ompCallCount = 0;
     const svc2 = createTranslateService({
       dataDir,
@@ -816,6 +963,34 @@ test("Independent provider store: works without OMP, persists providers.json (ma
       ["deepseek-prod", "vulture"],
     );
 
+    for (const snapshot of [added, edited, reloaded, imported, await svc2.getOmpProviders()]) {
+      assert.doesNotMatch(JSON.stringify(snapshot), /sk-secret-deepseek-9876|fixture-header-value|sk-mock-primary/);
+      for (const provider of snapshot.providers) {
+        assert.equal("apiKey" in provider || "headers" in provider, false);
+      }
+    }
+
+    const beforeRejected = await fs.readFile(storePath);
+    await assert.rejects(
+      svc2.upsertProvider({ originalId: "deepseek-prod", id: "vulture", baseUrl: "https://example.com/v1" }),
+      /already exists/,
+    );
+    await assert.rejects(
+      svc2.upsertProvider({ id: "deepseek-prod", baseUrl: "http://169.254.169.254/latest/meta-data" }),
+      /blocked host/i,
+    );
+    assert.deepEqual(await fs.readFile(storePath), beforeRejected);
+    assert.deepEqual((await svc2.getProviders()).providers, imported.providers);
+
+    const cleared = await svc2.upsertProvider({
+      id: "deepseek-prod", baseUrl: "https://api.deepseek.com/v1", clearApiKey: true,
+    });
+    assert.equal(cleared.provider.hasApiKey, false);
+    assert.equal(cleared.provider.apiKeyMasked, "");
+    const clearedDisk = await readPrivateJson(dataDir, "providers.json");
+    assert.equal(clearedDisk.providers.find((p) => p.id === "deepseek-prod").apiKey, "");
+    assert.equal(clearedDisk.providers.find((p) => p.id === "vulture").apiKey, "sk-mock-primary");
+
     // 4. Delete a provider cleanly updates registry & defaultSelection
     const afterDel = await svc2.deleteProvider({ id: "deepseek-prod" });
     assert.deepEqual(
@@ -823,6 +998,9 @@ test("Independent provider store: works without OMP, persists providers.json (ma
       ["vulture"],
     );
     assert.equal(afterDel.defaultSelection.providerId, "vulture");
+    const remaining = await readPrivateJson(dataDir, "providers.json");
+    assert.deepEqual(remaining.providers.map((p) => p.id), ["vulture"]);
+    assert.deepEqual(remaining.defaultSelection, afterDel.defaultSelection);
     await svc2.dispose();
   } finally {
     await fs.rm(dataDir, { recursive: true, force: true });
@@ -842,12 +1020,18 @@ test("First-run OMP auto-seed materializes providers.json and stays decoupled ev
     const snap1 = await svc1.getProviders();
     assert.equal(snap1.providers.length, 1);
     assert.equal(snap1.providers[0].id, "vulture");
+    assert.equal(snap1.seededFromOmp, true);
+    const seeded = await readPrivateJson(dataDir, "providers.json");
+    assert.equal(seeded.providers[0].apiKey, "sk-mock-primary");
+    assert.deepEqual(seeded.defaultSelection, snap1.defaultSelection);
     await svc1.dispose();
 
     // Remove OMP completely -> second boot still loads materialized providers.json without error
     ompAvailable = false;
     const svc2 = createTranslateService({ dataDir, loadCatalog: loadOmp });
     const snap2 = await svc2.getProviders();
+    assert.equal(snap2.seededFromOmp, false);
+    assert.deepEqual(snap2.providers, snap1.providers);
     assert.equal(snap2.providers.length, 1);
     assert.equal(snap2.providers[0].id, "vulture");
     assert.equal(snap2.providers[0].hasApiKey, true);
@@ -860,11 +1044,14 @@ test("First-run OMP auto-seed materializes providers.json and stays decoupled ev
 test("Concurrent cold-start ensureLoaded race coalesces OMP seeding without empty-provider errors", async () => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "t3tb-srv-race-"));
   let ompCallCount = 0;
+  const seeding = Promise.withResolvers();
+  const release = Promise.withResolvers();
   const svc = createTranslateService({
     dataDir,
     loadCatalog: async () => {
       ompCallCount += 1;
-      await new Promise((r) => setTimeout(r, 80));
+      seeding.resolve();
+      await release.promise;
       return makeMockCatalog();
     },
     fetchImpl: async () => ({
@@ -875,11 +1062,15 @@ test("Concurrent cold-start ensureLoaded race coalesces OMP seeding without empt
   });
 
   try {
-    const [cat, promptRes, replyRes] = await Promise.all([
-      svc.getProviders(),
+    const providers = svc.getProviders();
+    await seeding.promise;
+    const results = Promise.all([
+      providers,
       svc.translatePrompt({ text: "并发冷启动测试" }),
       svc.translateReply({ text: "Concurrent cold start reply test." }),
     ]);
+    release.resolve();
+    const [cat, promptRes, replyRes] = await results;
     assert.equal(ompCallCount, 1, "Concurrent cold-start calls must share a single loadPromise");
     assert.equal(cat.providers.length, 1);
     assert.equal(promptRes.ok, true);
@@ -965,7 +1156,22 @@ test("Stale providerId falls back to defaultSelection and fallback results persi
     });
     assert.equal(pHit.cached, true);
     assert.equal(rHit.cached, true);
+    assert.equal(pHit.translated, pFb.translated);
+    assert.deepEqual(rHit.translation, rFb.translation);
+    const backup = { providerId: "backup-ok", modelId: "m2" };
+    assert.equal((await svc2.translatePrompt({ ...backup, text: "主挂备活缓存测试" })).cached, true);
+    assert.equal((await svc2.translateReply({ ...backup, text: "Primary down fallback reply caching test." })).cached, true);
     assert.equal(calls.length, 0, "Disk cache hit for fallback result must make zero network calls");
+
+    const stats = await svc2.getCacheStats();
+    assert.equal(stats.replyEntries, 1);
+    assert.ok(stats.promptEntries > 0);
+    const cleared = await svc2.clearCache();
+    assert.equal(cleared.clearedReplies, 1, "Primary alias must not count as a second reply");
+    assert.equal(cleared.clearedPrompts, stats.promptEntries);
+    const empty = await readPrivateJson(dataDir, "translation-cache.json");
+    assert.deepEqual(empty.prompts, {});
+    assert.deepEqual(empty.replies, {});
     await svc2.dispose();
   } finally {
     await fs.rm(dataDir, { recursive: true, force: true });
@@ -1015,7 +1221,7 @@ test("thinkingMode 'none', query-string baseUrl pathname joining, and bridge-dae
     },
   });
 
-  const daemon = createBridgeHttpServer({ host: "127.0.0.1", port: 0, service: svc, log: () => {} });
+  const daemon = createBridgeHttpServer({ host: "127.0.0.1", port: 0, authToken: "", service: svc, log: () => {} });
   try {
     const res = await svc.translatePrompt({ text: "测试 none 思考策略与查询参数 URL" });
     assert.equal(res.ok, true);
