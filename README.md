@@ -1,5 +1,7 @@
 # T3 Translate Bridge (Native Official T3 Code Integration)
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](LICENSE)
+
 双向中文 ⇄ 英文翻译集成，直接内置于官方原版 **T3 Code (Beta)** 中运行：
 
 - **零第三方扩展平台**：彻底抛弃 `t3code-extensions`，继续日常使用官方 `T3 Code (Beta)`；
